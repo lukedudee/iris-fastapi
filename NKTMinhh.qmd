@@ -1,0 +1,638 @@
+---
+title: "FIFA Ranking Dashboard"
+author: "Nguyễn Khoa Thông Minh"
+format:
+  dashboard:
+    orientation: columns
+    theme: cosmo
+server: shiny
+---
+
+```{r}
+#| context: setup
+
+library(shiny)
+library(ggplot2)
+library(dplyr)
+library(readr)
+
+# =========================================================
+# ĐỌC VÀ XỬ LÝ DỮ LIỆU
+# =========================================================
+
+data_files <- list.files(
+  pattern = "^fifa_ranking_2022-10-06.*\\.csv$",
+  full.names = TRUE
+)
+
+if (length(data_files) == 0) {
+  stop("Không tìm thấy file CSV FIFA Ranking. Hãy đặt file fifa_ranking_2022-10-06.csv cùng thư mục với file .qmd.")
+}
+
+fifa <- read_csv(
+  data_files[1],
+  show_col_types = FALSE
+)
+
+required_columns <- c(
+  "team", "team_code", "association", "rank",
+  "previous_rank", "points", "previous_points"
+)
+missing_columns <- setdiff(required_columns, names(fifa))
+if (length(missing_columns) > 0) {
+  stop(paste("CSV thiếu cột:", paste(missing_columns, collapse = ", ")))
+}
+
+fifa <- fifa |>
+  mutate(
+    team = as.character(team),
+    team_code = as.character(team_code),
+    association = as.character(association),
+    rank = suppressWarnings(as.numeric(unlist(rank))),
+    previous_rank = suppressWarnings(as.numeric(unlist(previous_rank))),
+    points = suppressWarnings(as.numeric(unlist(points))),
+    previous_points = suppressWarnings(as.numeric(unlist(previous_points)))
+  ) |>
+  mutate(
+    rank_change = previous_rank - rank,
+    points_change = points - previous_points
+  )
+
+rank_values <- fifa$rank[is.finite(fifa$rank)]
+points_values <- fifa$points[is.finite(fifa$points)]
+
+if (length(rank_values) == 0) {
+  stop("Cột rank không có dữ liệu số hợp lệ.")
+}
+
+if (length(points_values) == 0) {
+  stop("Cột points không có dữ liệu số hợp lệ.")
+}
+
+rank_min <- min(rank_values)
+rank_max <- max(rank_values)
+
+points_min <- floor(min(points_values))
+points_max <- ceiling(max(points_values))
+
+if (rank_min == rank_max) {
+  rank_max <- rank_min + 1
+}
+
+if (points_min == points_max) {
+  points_max <- points_min + 1
+}
+
+associations <- sort(unique(na.omit(fifa$association)))
+teams_list <- sort(unique(na.omit(fifa$team)))
+
+# Chuẩn bị dữ liệu sạch cho mô hình hồi quy
+fifa_model_data <- fifa |>
+  filter(is.finite(points), is.finite(previous_points), !is.na(association)) |>
+  mutate(association = as.factor(association))
+```
+
+# Tổng quan xếp hạng
+
+## Bộ lọc {.sidebar}
+
+```{r}
+selectInput(
+  "association_1",
+  "Chọn liên đoàn",
+  choices = c("Tất cả", associations),
+  selected = "Tất cả"
+)
+
+sliderInput(
+  "rank_range_1",
+  "Khoảng thứ hạng",
+  min = rank_min,
+  max = rank_max,
+  value = c(rank_min, min(30, rank_max)),
+  step = 1
+)
+
+selectizeInput(
+  "team_search_1",
+  "Tìm kiếm/Chọn đội tuyển",
+  choices = c("Tất cả", teams_list),
+  selected = "Tất cả",
+  multiple = TRUE,
+  options = list(placeholder = 'Gõ tên đội (VD: Brazil)')
+)
+```
+
+## Chỉ số tổng quan
+
+```{r}
+#| context: server
+
+output$summary_cards <- renderUI({
+  rr <- { rr <- suppressWarnings(as.numeric(unlist(input$rank_range_1, use.names = FALSE))); rr <- rr[is.finite(rr)]; if (length(rr) < 2) rr <- c(rank_min, rank_max) else rr <- rr[1:2] }
+
+  values <- suppressWarnings(as.numeric(fifa$rank))
+  keep <- !is.na(values) & values >= rr[1] & values <= rr[2]
+  data <- fifa[keep, , drop = FALSE]
+
+  if (!is.null(input$association_1) && input$association_1 != "Tất cả") {
+    data <- data |> filter(association == input$association_1)
+  }
+  
+  if (!is.null(input$team_search_1) && !("Tất cả" %in% input$team_search_1) && length(input$team_search_1) > 0) {
+    data <- data |> filter(team %in% input$team_search_1)
+  }
+
+  if (nrow(data) == 0) {
+    return(HTML("<div class='alert alert-warning'>Không có dữ liệu phù hợp với bộ lọc.</div>"))
+  }
+
+  avg_points <- mean(data$points, na.rm = TRUE)
+  max_points <- max(data$points, na.rm = TRUE)
+
+  HTML(
+    paste0(
+      "<div class='row g-3'>",
+      "<div class='col-md-4'><div class='card p-3'><h5>Số đội tuyển</h5><h2>", nrow(data), "</h2></div></div>",
+      "<div class='col-md-4'><div class='card p-3'><h5>Điểm trung bình</h5><h2>", round(avg_points, 2), "</h2></div></div>",
+      "<div class='col-md-4'><div class='card p-3'><h5>Điểm cao nhất</h5><h2>", round(max_points, 2), "</h2></div></div>",
+      "</div>"
+    )
+  )
+})
+```
+
+```{r}
+uiOutput("summary_cards")
+```
+
+## Top đội tuyển trong phạm vi lọc
+
+```{r}
+#| context: server
+
+output$ranking_plot <- renderPlot({
+  rr <- { rr <- suppressWarnings(as.numeric(unlist(input$rank_range_1, use.names = FALSE))); rr <- rr[is.finite(rr)]; if (length(rr) < 2) rr <- c(rank_min, rank_max) else rr <- rr[1:2] }
+
+  values <- suppressWarnings(as.numeric(fifa$rank))
+  keep <- !is.na(values) & values >= rr[1] & values <= rr[2]
+  data <- fifa[keep, , drop = FALSE]
+
+  if (!is.null(input$association_1) && input$association_1 != "Tất cả") {
+    data <- data |> filter(association == input$association_1)
+  }
+  
+  if (!is.null(input$team_search_1) && !("Tất cả" %in% input$team_search_1) && length(input$team_search_1) > 0) {
+    data <- data |> filter(team %in% input$team_search_1)
+  }
+
+  validate(need(nrow(data) > 0, "Không có dữ liệu phù hợp với bộ lọc."))
+
+  data_plot <- data |>
+    arrange(rank) |>
+    slice_head(n = min(10, nrow(data)))
+
+  ggplot(data_plot, aes(x = reorder(team, points), y = points)) +
+    geom_col(fill = "darkred") +
+    coord_flip() +
+    labs(title = "Điểm FIFA của các đội tuyển đứng đầu", x = "Đội tuyển", y = "Điểm FIFA") +
+    theme_minimal(base_size = 13)
+})
+```
+
+```{r}
+plotOutput("ranking_plot", height = "430px")
+```
+
+## Bảng xếp hạng
+
+```{r}
+#| context: server
+
+output$ranking_table <- renderTable({
+  rr <- { rr <- suppressWarnings(as.numeric(unlist(input$rank_range_1, use.names = FALSE))); rr <- rr[is.finite(rr)]; if (length(rr) < 2) rr <- c(rank_min, rank_max) else rr <- rr[1:2] }
+
+  values <- suppressWarnings(as.numeric(fifa$rank))
+  keep <- !is.na(values) & values >= rr[1] & values <= rr[2]
+  data <- fifa[keep, , drop = FALSE]
+
+  if (!is.null(input$association_1) && input$association_1 != "Tất cả") {
+    data <- data |> filter(association == input$association_1)
+  }
+  
+  if (!is.null(input$team_search_1) && !("Tất cả" %in% input$team_search_1) && length(input$team_search_1) > 0) {
+    data <- data |> filter(team %in% input$team_search_1)
+  }
+
+  data |>
+    arrange(rank) |>
+    select(rank, team, association, points, previous_rank, rank_change) |>
+    head(15) |>
+    rename(
+      "Hạng" = rank,
+      "Đội tuyển" = team,
+      "Liên đoàn" = association,
+      "Điểm" = points,
+      "Hạng trước" = previous_rank,
+      "Thay đổi" = rank_change
+    )
+}, striped = TRUE, bordered = TRUE, hover = TRUE, spacing = "s")
+```
+
+```{r}
+tableOutput("ranking_table")
+```
+
+# Phân tích biến động
+
+## Bộ lọc {.sidebar}
+
+```{r}
+selectInput(
+  "association_2",
+  "Chọn liên đoàn",
+  choices = c("Tất cả", associations),
+  selected = "Tất cả"
+)
+
+sliderInput(
+  "points_range_2",
+  "Khoảng điểm FIFA",
+  min = points_min,
+  max = points_max,
+  value = c(points_min, points_max),
+  step = 25
+)
+
+selectizeInput(
+  "team_search_2",
+  "Tìm kiếm/Chọn đội tuyển",
+  choices = c("Tất cả", teams_list),
+  selected = "Tất cả",
+  multiple = TRUE,
+  options = list(placeholder = 'Gõ tên đội (VD: Vietnam)')
+)
+```
+
+## Thay đổi thứ hạng
+
+```{r}
+#| context: server
+
+output$change_plot <- renderPlot({
+  rr <- { rr <- suppressWarnings(as.numeric(unlist(input$points_range_2, use.names = FALSE))); rr <- rr[is.finite(rr)]; if (length(rr) < 2) rr <- c(points_min, points_max) else rr <- rr[1:2] }
+
+  values <- suppressWarnings(as.numeric(fifa$points))
+  keep <- !is.na(values) & values >= rr[1] & values <= rr[2]
+  data <- fifa[keep, , drop = FALSE]
+
+  if (!is.null(input$association_2) && input$association_2 != "Tất cả") {
+    data <- data |> filter(association == input$association_2)
+  }
+  
+  if (!is.null(input$team_search_2) && !("Tất cả" %in% input$team_search_2) && length(input$team_search_2) > 0) {
+    data <- data |> filter(team %in% input$team_search_2)
+  }
+
+  validate(need(nrow(data) > 0, "Không có dữ liệu phù hợp với bộ lọc."))
+
+  data_plot <- data |>
+    filter(!is.na(rank_change)) |>
+    arrange(desc(rank_change)) |>
+    slice_head(n = min(12, nrow(data)))
+
+  ggplot(data_plot, aes(x = reorder(team, rank_change), y = rank_change)) +
+    geom_col(fill = "darkorange") +
+    coord_flip() +
+    labs(title = "Các đội tuyển có mức tăng hạng nổi bật", x = "Đội tuyển", y = "Số bậc tăng hạng") +
+    theme_minimal(base_size = 13)
+})
+```
+
+```{r}
+plotOutput("change_plot", height = "450px")
+```
+
+## Phân bố điểm theo liên đoàn
+
+```{r}
+#| context: server
+
+output$association_plot <- renderPlot({
+  rr <- { rr <- suppressWarnings(as.numeric(unlist(input$points_range_2, use.names = FALSE))); rr <- rr[is.finite(rr)]; if (length(rr) < 2) rr <- c(points_min, points_max) else rr <- rr[1:2] }
+
+  values <- suppressWarnings(as.numeric(fifa$points))
+  keep <- !is.na(values) & values >= rr[1] & values <= rr[2]
+  data <- fifa[keep, , drop = FALSE]
+
+  if (!is.null(input$association_2) && input$association_2 != "Tất cả") {
+    data <- data |> filter(association == input$association_2)
+  }
+  
+  if (!is.null(input$team_search_2) && !("Tất cả" %in% input$team_search_2) && length(input$team_search_2) > 0) {
+    data <- data |> filter(team %in% input$team_search_2)
+  }
+
+  validate(need(nrow(data) > 0, "Không có dữ liệu phù hợp với bộ lọc."))
+
+  ggplot(data, aes(x = association, y = points)) +
+    geom_boxplot(fill = "lightgreen") +
+    labs(title = "Phân bố điểm FIFA theo liên đoàn", x = "Liên đoàn", y = "Điểm FIFA") +
+    theme_minimal(base_size = 13) +
+    theme(axis.text.x = element_text(angle = 35, hjust = 1))
+})
+```
+
+```{r}
+plotOutput("association_plot", height = "400px")
+```
+
+## Các đội thay đổi nhiều nhất
+
+```{r}
+#| context: server
+
+output$change_table <- renderTable({
+  rr <- { rr <- suppressWarnings(as.numeric(unlist(input$points_range_2, use.names = FALSE))); rr <- rr[is.finite(rr)]; if (length(rr) < 2) rr <- c(points_min, points_max) else rr <- rr[1:2] }
+
+  values <- suppressWarnings(as.numeric(fifa$points))
+  keep <- !is.na(values) & values >= rr[1] & values <= rr[2]
+  data <- fifa[keep, , drop = FALSE]
+
+  if (!is.null(input$association_2) && input$association_2 != "Tất cả") {
+    data <- data |> filter(association == input$association_2)
+  }
+  
+  if (!is.null(input$team_search_2) && !("Tất cả" %in% input$team_search_2) && length(input$team_search_2) > 0) {
+    data <- data |> filter(team %in% input$team_search_2)
+  }
+
+  data |>
+    filter(!is.na(rank_change)) |>
+    arrange(desc(abs(rank_change))) |>
+    select(team, association, rank, previous_rank, rank_change, points_change) |>
+    head(15) |>
+    rename(
+      "Đội tuyển" = team,
+      "Liên đoàn" = association,
+      "Hạng hiện tại" = rank,
+      "Hạng trước" = previous_rank,
+      "Thay đổi hạng" = rank_change,
+      "Thay đổi điểm" = points_change
+    )
+}, striped = TRUE, bordered = TRUE, hover = TRUE, spacing = "s")
+```
+
+```{r}
+tableOutput("change_table")
+```
+
+```{r}
+selectInput(
+  "model_type",
+  "Chọn biến đầu vào dự đoán điểm FIFA",
+  choices = c(
+    "Chỉ dùng điểm kỳ trước (Hồi quy đơn)" = "simple",
+    "Dùng điểm kỳ trước + Liên đoàn (Hồi quy đa biến)" = "multiple"
+  ),
+  selected = "multiple"
+)
+
+sliderInput(
+  "train_ratio",
+  "Tỷ lệ tập huấn luyện (Train %)",
+  min = 60,
+  max = 90,
+  value = 80,
+  step = 5
+)
+
+numericInput(
+  "seed_val",
+  "Seed ngẫu nhiên (tái lập kết quả)",
+  value = 42,
+  min = 1,
+  max = 9999
+)
+
+hr()
+
+numericInput(
+  "pred_prev_points",
+  "Nhập điểm kỳ trước để dự đoán:",
+  value = 1500,
+  min = 500,
+  max = 2200,
+  step = 10
+)
+
+selectInput(
+  "pred_assoc",
+  "Chọn liên đoàn để dự đoán:",
+  choices = associations,
+  selected = "AFC"
+)
+```
+
+```{r}
+#| context: server
+
+model_results <- reactive({
+  set.seed(input$seed_val)
+  n <- nrow(fifa_model_data)
+  train_idx <- sample(seq_len(n), size = floor((input$train_ratio / 100) * n))
+  
+  train_df <- fifa_model_data[train_idx, ]
+  test_df  <- fifa_model_data[-train_idx, ]
+  
+  if (input$model_type == "simple") {
+    fit <- lm(points ~ previous_points, data = train_df)
+  } else {
+    fit <- lm(points ~ previous_points + association, data = train_df)
+  }
+  
+  preds <- predict(fit, newdata = test_df)
+  
+  rmse <- sqrt(mean((test_df$points - preds)^2))
+  mae  <- mean(abs(test_df$points - preds))
+  r2_test <- cor(test_df$points, preds)^2
+  
+  test_df$predicted_points <- preds
+  test_df$residual <- test_df$points - preds
+  
+  list(
+    fit = fit,
+    train_df = train_df,
+    test_df = test_df,
+    rmse = rmse,
+    mae = mae,
+    r2_test = r2_test
+  )
+})
+
+output$train_info <- renderUI({
+  res <- model_results()
+  r2_train <- round(summary(res$fit)$r.squared, 4)
+
+  HTML(paste0(
+    "<div class='row g-2 mb-2 text-center'>",
+      "<div class='col-md-4'>",
+        "<div class='card p-2 bg-light'>",
+          "<small class='text-muted'>Tập huấn luyện (Train)</small>",
+          "<h4 class='mb-0'>", nrow(res$train_df), " đội</h4>",
+        "</div>",
+      "</div>",
+      "<div class='col-md-4'>",
+        "<div class='card p-2 bg-light'>",
+          "<small class='text-muted'>Tập kiểm thử (Test)</small>",
+          "<h4 class='mb-0'>", nrow(res$test_df), " đội</h4>",
+        "</div>",
+      "</div>",
+      "<div class='col-md-4'>",
+        "<div class='card p-2 bg-light'>",
+          "<small class='text-muted'>Độ khớp tập Train (R²)</small>",
+          "<h4 class='mb-0'>", r2_train, "</h4>",
+        "</div>",
+      "</div>",
+    "</div>"
+  ))
+})
+
+output$model_formula_box <- renderUI({
+  res <- model_results()
+  coefs <- coef(res$fit)
+  b0 <- round(coefs[1], 2)
+  b1 <- round(coefs["previous_points"], 4)
+
+  eq_text <- if (input$model_type == "simple") {
+    paste0("Điểm hiện tại = ", b0, " + (", b1, " × Điểm kỳ trước)")
+  } else {
+    paste0("Điểm hiện tại = ", b0, " + (", b1, " × Điểm kỳ trước) + hiệu ứng theo Liên đoàn")
+  }
+
+  HTML(paste0(
+    "<div class='alert alert-secondary py-2 px-3 mb-2'>",
+      "<strong>Phương trình ước lượng:</strong> ", eq_text,
+    "</div>"
+  ))
+})
+
+output$train_plot <- renderPlot({
+  res <- model_results()
+  ggplot(res$train_df, aes(x = previous_points, y = points)) +
+    geom_point(aes(color = association), alpha = 0.75, size = 2.5) +
+    geom_smooth(method = "lm", se = TRUE, color = "black", linewidth = 1) +
+    labs(
+      title = "Đường hồi quy trên tập huấn luyện",
+      x = "Điểm kỳ trước",
+      y = "Điểm hiện tại ",
+      color = "Liên đoàn"
+    ) +
+    theme_minimal(base_size = 13)
+})
+
+output$model_coef_table <- renderTable({
+  res <- model_results()
+  tbl <- as.data.frame(summary(res$fit)$coefficients)
+  tbl$Biến <- rownames(tbl)
+  tbl |>
+    transmute(
+      "Biến / Hệ số" = Biến,
+      "Hệ số (Estimate)" = round(Estimate, 4),
+      "Sai số chuẩn" = round(`Std. Error`, 4),
+      "Giá trị t" = round(`t value`, 2),
+      "p-value" = ifelse(`Pr(>|t|)` < 0.001, "< 0.001", round(`Pr(>|t|)`, 4))
+    )
+}, striped = TRUE, bordered = TRUE, hover = TRUE, spacing = "s")
+```
+
+```{r}
+uiOutput("train_info")
+uiOutput("model_formula_box")
+plotOutput("train_plot", height = "320px")
+tableOutput("model_coef_table")
+```
+
+```{r}
+#| context: server
+
+output$eval_cards <- renderUI({
+  res <- model_results()
+  
+  new_obs <- data.frame(
+    previous_points = input$pred_prev_points,
+    association = factor(input$pred_assoc, levels = levels(fifa_model_data$association))
+  )
+  pred_val <- predict(res$fit, newdata = new_obs)
+  
+  HTML(paste0(
+    "<div class='row g-3 mb-3'>",
+    "<div class='col-md-3'><div class='card p-3 border-primary'><h6>RMSE (Test)</h6><h3>", round(res$rmse, 2), "</h3></div></div>",
+    "<div class='col-md-3'><div class='card p-3 border-primary'><h6>MAE (Test)</h6><h3>", round(res$mae, 2), "</h3></div></div>",
+    "<div class='col-md-3'><div class='card p-3 border-primary'><h6>R-squared (Test)</h6><h3>", round(res$r2_test, 4), "</h3></div></div>",
+    "<div class='col-md-3'><div class='card p-3 bg-success text-white'><h6>Điểm dự đoán thử</h6><h3>", round(pred_val, 2), "</h3></div></div>",
+    "</div>"
+  ))
+})
+
+output$eval_plot <- renderPlot({
+  res <- model_results()
+  ggplot(res$test_df, aes(x = points, y = predicted_points)) +
+    geom_point(color = "steelblue", size = 2.8, alpha = 0.8) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "red", linewidth = 1) +
+    labs(
+      title = "So sánh Giá trị thực tế vs Giá trị dự đoán",
+      x = "Điểm thực tế",
+      y = "Điểm dự đoán"
+    ) +
+    theme_minimal(base_size = 13)
+})
+
+output$residual_plot <- renderPlot({
+  res <- model_results()
+  ggplot(res$test_df, aes(x = predicted_points, y = residual)) +
+    geom_point(color = "purple", size = 2.5, alpha = 0.8) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "red", linewidth = 1) +
+    labs(
+      title = "Biểu đồ phần dư (Residuals vs Fitted)",
+      x = "Điểm dự đoán (Predicted Points)",
+      y = "Phần dư (Residual)"
+    ) +
+    theme_minimal(base_size = 13)
+})
+
+output$eval_table <- renderTable({
+  res <- model_results()
+  res$test_df |>
+    arrange(desc(abs(residual))) |>
+    select(team, association, previous_points, points, predicted_points, residual) |>
+    head(10) |>
+    mutate(
+      predicted_points = round(predicted_points, 2),
+      residual = round(residual, 2)
+    ) |>
+    rename(
+      "Đội tuyển" = team,
+      "Liên đoàn" = association,
+      "Điểm trước" = previous_points,
+      "Điểm thực tế" = points,
+      "Điểm dự đoán" = predicted_points,
+      "Sai số (Residual)" = residual
+    )
+}, striped = TRUE, bordered = TRUE, hover = TRUE, spacing = "s")
+```
+
+```{r}
+uiOutput("eval_cards")
+```
+
+```{r}
+#| layout-ncol: 2
+plotOutput("eval_plot", height = "320px")
+plotOutput("residual_plot", height = "320px")
+```
+
+```{r}
+tableOutput("eval_table")
+```
+
